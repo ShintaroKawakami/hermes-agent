@@ -28130,6 +28130,49 @@
               }
             ],
             "default": null
+          },
+          "catalog_state": {
+            "anyOf": [
+              {
+                "enum": [
+                  "live",
+                  "fresh",
+                  "stale",
+                  "fallback",
+                  "unknown"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Catalog State"
+          },
+          "catalog_age_seconds": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Catalog Age Seconds"
+          },
+          "catalog_degraded": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Catalog Degraded"
           }
         },
         "required": [

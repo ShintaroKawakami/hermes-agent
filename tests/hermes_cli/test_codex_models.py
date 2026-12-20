@@ -201,6 +201,80 @@ def test_fetch_from_api_keeps_supported_in_api_false_models(monkeypatch):
     assert "gpt-5.5" in models
     assert "gpt-5.3-codex-spark" in models
     assert "gpt-5-internal" not in models
+    assert models.catalog_status == "ok"
+
+
+@pytest.mark.parametrize("statuses,expected", [
+    ([401, 401], "auth_refused"),
+    ([403, 403], "auth_refused"),
+    ([200, 200], "unavailable"),
+])
+def test_codex_catalog_auth_refusal_is_distinguished(monkeypatch, tmp_path, statuses, expected):
+    """Only an observed 401/403 is an entitlement refusal; an empty HTTP 200 remains a transient miss."""
+    import sys
+    from hermes_cli import codex_models
+
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    answers = iter(statuses)
+
+    class _FakeResp:
+        def __init__(self, status_code):
+            self.status_code = status_code
+
+        def json(self):
+            return {"models": []}
+
+    class _FakeHttpx:
+        @staticmethod
+        def get(url, headers=None, timeout=None):
+            return _FakeResp(next(answers, statuses[-1]))
+
+    monkeypatch.setitem(sys.modules, "httpx", _FakeHttpx)
+    out = get_codex_model_ids(access_token=_codex_jwt("acct"))
+    assert out.catalog_status == expected
+
+
+def test_codex_catalog_transport_failure_is_not_auth_refusal(monkeypatch, tmp_path):
+    import sys
+    from hermes_cli import codex_models
+
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+
+    class _FakeHttpx:
+        @staticmethod
+        def get(url, headers=None, timeout=None):
+            raise TimeoutError("catalog probe timed out")
+
+    monkeypatch.setitem(sys.modules, "httpx", _FakeHttpx)
+    out = get_codex_model_ids(access_token=_codex_jwt("acct"))
+    assert out.catalog_status == "unavailable"
+
+
+def test_codex_catalog_auth_refusal_survives_a_later_transport_failure(monkeypatch, tmp_path):
+    """A later timeout does not erase the stronger 401/403 evidence already observed in the same probe."""
+    import sys
+    from hermes_cli import codex_models
+
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    calls = {"count": 0}
+
+    class _FakeResp:
+        status_code = 401
+
+        def json(self):
+            return {"models": []}
+
+    class _FakeHttpx:
+        @staticmethod
+        def get(url, headers=None, timeout=None):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                return _FakeResp()
+            raise TimeoutError("fallback URL timed out")
+
+    monkeypatch.setitem(sys.modules, "httpx", _FakeHttpx)
+    out = get_codex_model_ids(access_token=_codex_jwt("acct"))
+    assert out.catalog_status == "auth_refused"
 
 
 def test_astra_requires_live_codex_account_discovery(monkeypatch, tmp_path):

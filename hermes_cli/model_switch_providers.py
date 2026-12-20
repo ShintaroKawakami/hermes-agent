@@ -506,22 +506,25 @@ def _live_or_curated_ids(slug: str, curated: dict, *fallback_keys: str, merge_mo
     contributes its curated list instead of stalling the whole picker (#114215)."""
     from hermes_cli.chat_catalog import without_generation_models
     from hermes_cli.models import (
-        _MODELS_DEV_PREFERRED, _merge_with_models_dev,
+        _MODELS_DEV_PREFERRED, _catalog_adoption, _merge_with_models_dev, _with_catalog_adoption,
         cached_provider_model_ids, fetch_openrouter_models,
     )
 
     # Only OpenRouter's curated cache tracks the manifest. A relay owns its own catalog instead.
     if _uses_curated_openrouter(slug):
         model_ids = [mid for mid, _ in fetch_openrouter_models(cache_only=non_blocking)]
+        adoption = None
     else:
         model_ids = cached_provider_model_ids(slug, non_blocking=non_blocking)
+        adoption = _catalog_adoption(model_ids)
     if not model_ids:
         if incomplete is not None:
             incomplete.add(slug)
         model_ids = _first_curated(curated, fallback_keys or (slug,))
         if merge_models_dev and slug in _MODELS_DEV_PREFERRED:
             model_ids = _merge_with_models_dev(slug, model_ids)
-    return without_generation_models(model_ids)
+        adoption = {"catalog_state": "unknown", "catalog_degraded": True}
+    return _with_catalog_adoption(without_generation_models(model_ids), adoption)
 
 
 def _first_curated(curated: dict, keys) -> list:
@@ -659,6 +662,12 @@ def _extend_unique(target: list, items) -> None:
     for item in items:
         if item and item not in target:
             target.append(item)
+
+
+def _carry_catalog_adoption(rows: list, source: list) -> list:
+    """Keep the adoption state captured when the catalog was read across order/dedupe transforms."""
+    from hermes_cli.models import _catalog_adoption, _with_catalog_adoption
+    return _with_catalog_adoption(rows, _catalog_adoption(source))
 
 
 def _norm_url(url: Any) -> str:
@@ -888,6 +897,10 @@ class _PickerBuild:
             "slug": slug, "name": name, "is_current": is_current, "is_user_defined": False,
             "models": _cap_models(model_ids, self.max_models, slug if uncapped_ok else ""),
             "total_models": len(model_ids), "source": source}
+        from hermes_cli.models import _catalog_adoption
+        adoption = _catalog_adoption(model_ids)
+        if adoption is not None:
+            row.update(adoption)
         if slug == "nous":
             # Free-tier identity: one row "Nous · free tier" / nous/welcome, or no row when
             # nous.guest is off. Still marks the slug seen so a later lap cannot re-emit it.
@@ -983,7 +996,7 @@ def _lap_builtin_rows(b: _PickerBuild, data: dict, user_providers: dict) -> None
         # emit it later because this row owns the slug.
         configured = user_providers.get(hermes_id) if isinstance(user_providers, dict) else None
         configured_models = _declared_model_ids(configured.get("models")) if isinstance(configured, dict) else []
-        model_ids = list(dict.fromkeys([*configured_models, *model_ids]))
+        model_ids = _carry_catalog_adoption(list(dict.fromkeys([*configured_models, *model_ids])), model_ids)
         pinfo = get_provider_info(mdev_id)
         display_name = pconfig.name if pconfig and pconfig.name else (pinfo.name if pinfo else mdev_id)
         b.add_builtin_row(
@@ -1070,7 +1083,8 @@ def _lap_overlay_rows(b: _PickerBuild, data: dict, user_providers: dict) -> None
         # (section 1); section 3 never emits it because this row owns the slug (#27989).
         configured = user_providers.get(hermes_slug) or user_providers.get(pid) if isinstance(user_providers, dict) else None
         if isinstance(configured, dict):
-            model_ids = list(dict.fromkeys([*_declared_model_ids(configured.get("models")), *model_ids]))
+            model_ids = _carry_catalog_adoption(
+                list(dict.fromkeys([*_declared_model_ids(configured.get("models")), *model_ids])), model_ids)
         b.add_builtin_row(
             hermes_slug, get_label(hermes_slug), b.current_provider in (hermes_slug, pid), model_ids, "hermes")
         b.seen_slugs.add(pid.lower())

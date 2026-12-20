@@ -150,31 +150,58 @@ def _ranked_slugs(entries: object) -> list[str]:
     return _dedupe(slug for _, slug in sortable)
 
 
+class CodexCatalogModels(list[str]):
+    """Codex model ids plus a non-secret status for the catalog fetch that produced them.
+
+    ``catalog_status`` is deliberately small: ``ok`` for a successful live catalog,
+    ``auth_refused`` only for an observed HTTP 401/403, and ``unavailable`` for every other
+    miss (network, timeout, empty 200, malformed response, missing/unsuitable credential).
+    """
+
+    catalog_status = "unknown"
+
+
+def _codex_catalog_result(model_ids: list[str], status: str) -> CodexCatalogModels:
+    result = CodexCatalogModels(model_ids)
+    result.catalog_status = status
+    return result
+
+
 def _fetch_models_from_api(access_token: str, base_url: Optional[str] = None) -> list[str]:
     """Fetch available models from the Codex API. Returns visible models sorted by priority.
 
     ``base_url`` is the host the credential is routed to (resolved together with it); the
     catalog is fetched there, never from a host the credential does not belong to (#121486).
     """
+    seen_statuses: list[int] = []
     try:
         from agent.model_metadata import _codex_catalog_probe_allowed
         from hermes_cli.auth_codex import _codex_base_url
         catalog_base = (base_url or "").strip().rstrip("/") or _codex_base_url()
         if not _codex_catalog_probe_allowed(access_token, catalog_base):
-            return []
+            return _codex_catalog_result([], "unavailable")
         import httpx
         # The per-account catalog needs ChatGPT-Account-ID (else ``{"models":[]}`` with HTTP 200
         # masquerades as "no models") and, for residency-enforced workspaces, the residency header.
         from agent.codex_headers import codex_account_headers
         headers = {"Authorization": f"Bearer {access_token}", **codex_account_headers(access_token)}
         from agent.model_metadata import fetch_codex_catalog_entries
-        entries, _status = fetch_codex_catalog_entries(
-            lambda url: httpx.get(url, headers=headers, timeout=10), base_url=catalog_base)
+
+        def tracking_get(url: str):
+            response = httpx.get(url, headers=headers, timeout=10)
+            status = getattr(response, "status_code", None)
+            if isinstance(status, int):
+                seen_statuses.append(status)
+            return response
+
+        entries, _status = fetch_codex_catalog_entries(tracking_get, base_url=catalog_base)
     except Exception as exc:
         logger.debug("Failed to fetch Codex models from API: %s", exc)
-        return []
+        return _codex_catalog_result(
+            [], "auth_refused" if any(code in (401, 403) for code in seen_statuses) else "unavailable")
 
-    return _finalize_codex_models(_ranked_slugs(entries), _catalog_windows(entries))
+    status = "ok" if entries else ("auth_refused" if any(code in (401, 403) for code in seen_statuses) else "unavailable")
+    return _codex_catalog_result(_finalize_codex_models(_ranked_slugs(entries), _catalog_windows(entries)), status)
 
 
 def _read_default_model(codex_home: Path) -> Optional[str]:
@@ -212,10 +239,12 @@ def get_codex_model_ids(access_token: Optional[str] = None, base_url: Optional[s
     ``CuratedFallbackModels``: a cache placeholder that never replaces a verified catalog, since
     account-gated rows such as Astra are absent from the offline hints."""
     codex_home = Path(os.getenv("CODEX_HOME", "").strip() or str(Path.home() / ".codex")).expanduser()
+    api_status = "unavailable"
     if access_token:
         api_models = _fetch_models_from_api(access_token, base_url=base_url)
+        api_status = getattr(api_models, "catalog_status", "unavailable")
         if api_models:  # variants were judged against the catalog's windows; never re-add them here
-            return _add_forward_compat_models(api_models)
+            return _codex_catalog_result(_add_forward_compat_models(api_models), "ok")
     # Late: models_catalog_static builds its codex table from this module at import time.
     from hermes_cli.models_catalog_static import CuratedFallbackModels
 
@@ -225,6 +254,8 @@ def get_codex_model_ids(access_token: Optional[str] = None, base_url: Optional[s
     # dead slug; only these offline hints are filtered, a live catalog stays authoritative.
     default_model = _read_default_model(codex_home)
     hints = [*([default_model] if default_model else []), *_read_cache_models(codex_home), *DEFAULT_CODEX_MODELS]
-    return CuratedFallbackModels(_finalize_codex_models([
+    fallback = CuratedFallbackModels(_finalize_codex_models([
         m for m in hints
         if not codex_model_requires_account_discovery(m) and model_retirement("openai-codex", m) is None]))
+    fallback.catalog_status = api_status
+    return fallback

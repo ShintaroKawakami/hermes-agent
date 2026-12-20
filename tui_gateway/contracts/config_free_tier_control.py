@@ -731,6 +731,12 @@ class ModelOptionProvider(OpenModel):
     usage_free_models: list[str] | None = None
     limit: ProviderLimit | None = None
     usage: ProviderUsage | None = None
+    # Additive catalog provenance for rows backed by the provider-model disk cache. The state and
+    # age are captured when the row's model list is adopted; ``catalog_degraded`` is present only
+    # when fallback/unknown data or an expired/refused account-grace filtered account-gated rows.
+    catalog_state: Literal["live", "fresh", "stale", "fallback", "unknown"] | None = None
+    catalog_age_seconds: int | None = None
+    catalog_degraded: bool | None = None
 
 
 class ModelOptionsResult(Result):

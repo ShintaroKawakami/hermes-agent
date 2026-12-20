@@ -102,3 +102,24 @@ def test_anthropic_catalog_marks_the_curated_list_as_fallback_on_a_failed_live_f
         rows = mod.provider_model_ids("anthropic")
     assert isinstance(rows, mod.CuratedFallbackModels)
     assert rows == list(mod._PROVIDER_MODELS["anthropic"])
+
+
+@pytest.mark.parametrize("mode", ["blocking", "force_refresh", "non_blocking"])
+def test_expired_fallback_row_is_not_served_as_a_catalog_hint(mode):
+    # The 60s fallback TTL is intentional: past it, the picker substitutes first-run hints and
+    # labels them unknown instead of treating an outage placeholder as the account catalog.
+    cache = {"deepinfra": _row(STATIC, age_seconds=mod._PROVIDER_MODELS_FALLBACK_TTL + 1, fallback=True)}
+    with patch.object(mod, "_load_provider_models_cache", return_value=cache), \
+         patch.object(mod, "_credential_fingerprint", return_value="fp"), \
+         patch.object(mod, "_spawn_swr_refresh") as spawn, \
+         patch.object(mod, "provider_model_ids", return_value=[]):
+        if mode == "blocking":
+            out = mod.cached_provider_model_ids("deepinfra")
+        elif mode == "force_refresh":
+            out = mod.cached_provider_model_ids("deepinfra", force_refresh=True)
+        else:
+            out = mod.cached_provider_model_ids("deepinfra", non_blocking=True)
+    assert out == []
+    assert mod._catalog_adoption(out) == {"catalog_state": "unknown", "catalog_degraded": True}
+    if mode == "non_blocking":
+        spawn.assert_called_once_with("deepinfra")

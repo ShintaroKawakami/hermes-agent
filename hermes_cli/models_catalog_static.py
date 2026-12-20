@@ -13,6 +13,8 @@ class CuratedFallbackModels(list[str]):
     """A curated list served because the provider's live catalog was unavailable. The disk cache
     treats it as a placeholder, never as the account's real catalog (#107391)."""
 
+    catalog_status: str
+
 
 # Fallback OpenRouter snapshot used when the live catalog is unavailable, as
 # ``(model_id, description shown in menus)``. ``:free`` SKUs are described "free".
