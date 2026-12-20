@@ -291,9 +291,6 @@ def _discover_named_custom_models(provider_info: dict, api_key: str, configured_
     api_mode = provider_info.get("api_mode", "")
     provider_key = (provider_info.get("provider_key") or "").strip()
     print("Fetching available models...")
-    fetch_kwargs = {"timeout": 8.0}
-    if api_mode:
-        fetch_kwargs["api_mode"] = api_mode
     native_catalog_provider = "ollama" if provider_key.lower() == "ollama" or name.strip().lower() == "ollama" else "custom"
     extra_headers = normalize_extra_headers(provider_info.get("extra_headers")) or {}
     candidate_headers = _get_ollama_native_headers(base_url, api_key=api_key)
@@ -317,10 +314,13 @@ def _discover_named_custom_models(provider_info: dict, api_key: str, configured_
             live_models = fetch_ollama_local_models(base_url, timeout=8.0, headers=native_headers_arg)
             native_catalog_empty = live_models == []
             if live_models is None:
-                live_models = fetch_api_models(api_key, _normalize_openai_base_url(base_url), headers=native_headers_arg, **fetch_kwargs)
+                live_models = fetch_api_models(
+                    api_key, _normalize_openai_base_url(base_url), timeout=8.0, api_mode=api_mode,
+                    headers=native_headers_arg)
                 native_catalog_empty = False
     else:
-        live_models = fetch_api_models(api_key, base_url, headers=native_headers_arg, **fetch_kwargs)
+        live_models = fetch_api_models(
+            api_key, base_url, timeout=8.0, api_mode=api_mode, headers=native_headers_arg)
     models = configured_models if explicit_catalog else [] if native_catalog_empty else (live_models or configured_models)
     # Persist the live catalog to the custom_providers entry so no-probe surfaces
     # (dashboard, desktop, ACP) show the full list; mirrors model_switch.py's

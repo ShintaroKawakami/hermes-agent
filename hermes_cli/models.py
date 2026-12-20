@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- account-catalog entitlement fix at the existing provider-cache chokepoint; splitting the cache subsystem would be a separate high-risk refactor, and this fork change keeps the new grace/refusal logic beside the state machine it corrects.
 """Provider/model catalogs: discovery, caching, and identity helpers.
 
 Origin module; cohesive clusters live in siblings and are re-imported here so
@@ -1425,11 +1426,16 @@ def _openai_catalog(normalized: str, force_refresh: bool) -> Optional[list[str]]
     # OpenAI-compatible proxies keep the fallback (incomplete listings are common there).
     from hermes_cli.providers import is_official_openai_host
 
+    probe: dict[str, Any] = {}
     try:
-        live = fetch_api_models(api_key, base)
+        live = fetch_api_models(api_key, base, probe_result_out=probe)
     except Exception:
         live = None
     if not live:
+        if probe.get("auth_refused"):
+            rows = CuratedFallbackModels(static_catalog(normalized))
+            rows.catalog_status = "auth_refused"
+            return rows
         return None
     if not is_official_openai_host(base):
         return live
@@ -1606,9 +1612,20 @@ def _drop_delisted_opencode_models(normalized: str, rows: Optional[list[str]]) -
 
 
 def _chat_catalog_rows(models):
-    """Drop generation ids from a chat-catalog list, keeping its list subclass."""
+    """Drop generation ids from a chat-catalog list, keeping its list subclass and probe outcome."""
     from hermes_cli.chat_catalog import without_generation_models
-    return without_generation_models(models)
+    rows = without_generation_models(models)
+    if rows is not models:
+        try:
+            status = getattr(models, "catalog_status", None)
+            if status is not None:
+                rows.catalog_status = status
+            adoption = getattr(models, "catalog_adoption", None)
+            if isinstance(adoption, dict):
+                rows.catalog_adoption = dict(adoption)
+        except AttributeError:
+            pass  # a plain list cannot carry the marker; filtering still wins over failing the picker
+    return rows
 
 
 def _configured_relay_base_url(provider: str, *, respect_opt_in: bool = True) -> str:
@@ -1754,6 +1771,44 @@ _PROVIDER_MODELS_STALE_SERVE_MAX = 7 * 24 * 3600  # 7d
 # A curated fallback row is a placeholder for an outage, not a catalog: re-probe soon and never
 # serve it through the stale window.
 _PROVIDER_MODELS_FALLBACK_TTL = 60
+# [2026-12-20][fix] Account-gated models are proof of an entitlement, not merely catalog data.
+# A verified same-principal row may keep advertising them briefly while SWR revalidates, but the
+# display grace is 24h rather than the 7d stale window so revoked access cannot linger for a week;
+# an explicit auth refusal ends it immediately.
+_PROVIDER_MODELS_ACCOUNT_GRACE_MAX = 24 * 3600
+
+
+class _CatalogedModelIds(list[str]):
+    """Model ids plus the cache state captured when this exact list was adopted."""
+
+    def __init__(self, rows=(), catalog_adoption: Optional[dict] = None):
+        super().__init__(rows)
+        self.catalog_adoption = dict(catalog_adoption) if isinstance(catalog_adoption, dict) else None
+
+
+def _catalog_adoption(models: Any) -> Optional[dict]:
+    adoption = getattr(models, "catalog_adoption", None)
+    return dict(adoption) if isinstance(adoption, dict) else None
+
+
+def _with_catalog_adoption(models: list[str], adoption: Optional[dict]) -> list[str]:
+    return _CatalogedModelIds(models, adoption) if isinstance(adoption, dict) else models
+
+
+def _catalog_adoption_metadata(state: str, age_seconds: Optional[int] = None, *, degraded: bool = False) -> dict:
+    metadata = {"catalog_state": state}
+    if age_seconds is not None and state not in {"live", "unknown"}:
+        metadata["catalog_age_seconds"] = max(0, int(age_seconds))
+    if degraded:
+        metadata["catalog_degraded"] = True
+    return metadata
+
+
+def _adopted_catalog_rows(rows: list[str], state: str, age_seconds: Optional[int], *, degraded: bool) -> list[str]:
+    """Chat-filtered rows carrying the cache state observed at this exact adoption point."""
+    return _with_catalog_adoption(
+        _chat_catalog_rows(rows), _catalog_adoption_metadata(state, age_seconds, degraded=degraded))
+
 
 # Cache keys with a background SWR refresh in flight — dedupes concurrent refreshes.
 _swr_refresh_inflight: set = set()
@@ -1773,7 +1828,10 @@ def _live_result_entry(fp: str, live: list[str], existing: Any, at: Optional[flo
         return _cache_entry(fp, live, at)
     if _cache_entry_valid(existing, fp) and not existing.get("fallback"):
         return None
-    return {**_cache_entry(fp, live, at), "fallback": True}
+    row = {**_cache_entry(fp, live, at), "fallback": True}
+    if _catalog_auth_refused(live):
+        row["auth_refused_at"] = time.time() if at is None else at
+    return row
 
 
 def _ollama_native_probe_reachable() -> bool:
@@ -1801,10 +1859,18 @@ def _spawn_swr_refresh(cache_key: str, refresh_fn=None) -> None:
         _swr_refresh_inflight.add(inflight_key)
 
     def _default_refresh():
+        start_fp = _credential_fingerprint(cache_key)
         live = provider_model_ids(cache_key, force_refresh=True)
         if live or (cache_key == "ollama" and _ollama_native_probe_reachable()):
             fp = _credential_fingerprint(cache_key)
-            return _live_result_entry(fp, live or [], _load_provider_models_cache().get(cache_key))
+            if fp != start_fp:
+                return None  # the credential changed mid-fetch; no catalog can be attributed safely
+            existing = _load_provider_models_cache().get(cache_key)
+            entry = _live_result_entry(fp, live or [], existing)
+            if entry is None and _catalog_auth_refused(live):
+                _store_auth_refusal(cache_key, fp, time.time())
+                return None
+            return entry
         return None
 
     def _refresh() -> None:
@@ -1954,10 +2020,53 @@ def _store_cache_entry(cache_key: str, entry: dict) -> None:
 
     def write_row() -> None:
         cache = _load_provider_models_cache()
-        cache[cache_key] = entry
+        current = cache.get(cache_key)
+        incoming_at = entry.get("at")
+        incoming_fp = entry.get("fp")
+        same_fp = isinstance(incoming_fp, str) and isinstance(current, dict) and current.get("fp") == incoming_fp
+        if same_fp and entry.get("fallback") and _cache_entry_valid(current, incoming_fp) and not current.get("fallback"):
+            return
+        current_at = current.get("at") if same_fp else None
+        if (
+            _numeric_cache_time(current_at)
+            and _numeric_cache_time(incoming_at)
+            and current_at > incoming_at
+        ):
+            return
+        row = dict(entry)
+        refusal_at = current.get("auth_refused_at") if same_fp else None
+        if (
+            _numeric_cache_time(refusal_at)
+            and _numeric_cache_time(incoming_at)
+            and refusal_at > incoming_at
+        ):
+            row["auth_refused_at"] = refusal_at
+        cache[cache_key] = row
         _save_provider_models_cache(cache)
 
     write_under_cache_lock(_provider_models_cache_path(), write_row)
+
+
+def _store_auth_refusal(cache_key: str, fp: str, at: float) -> Optional[dict]:
+    """Annotate the newest same-credential verified row with a refusal, without rolling back models.
+
+    Returns the row visible at the write-lock boundary (whether or not it could be annotated) so the
+    caller adopts current cache state rather than the snapshot it loaded before a slow probe."""
+    from hermes_cli.models_cache_lock import write_under_cache_lock
+    outcome: dict[str, Optional[dict]] = {"entry": None}
+
+    def write_row() -> None:
+        cache = _load_provider_models_cache()
+        current = cache.get(cache_key)
+        outcome["entry"] = dict(current) if isinstance(current, dict) else None
+        refusal = _auth_refusal_cache_entry(fp, current, at)
+        if refusal is not None:
+            cache[cache_key] = refusal
+            _save_provider_models_cache(cache)
+            outcome["entry"] = dict(refusal)
+
+    write_under_cache_lock(_provider_models_cache_path(), write_row)
+    return outcome["entry"]
 
 
 def _normalized_cache_slug(provider: Optional[str]) -> str:
@@ -1973,6 +2082,59 @@ def _model_requires_account_discovery(provider: Optional[str], model: str) -> bo
         slug in {"openai", "openai-api"} and is_astra_model(model))
 
 
+def _catalog_auth_refused(live: Any) -> bool:
+    """Whether a catalog result carries a non-secret 401/403 refusal marker."""
+    return getattr(live, "catalog_status", "") == "auth_refused"
+
+
+def _numeric_cache_time(value: Any) -> TypeGuard[int | float]:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _auth_refusal_cache_entry(fp: str, existing: Any, at: Optional[float] = None) -> Optional[dict]:
+    """Existing verified row with an explicit refusal marker, or None when there is nothing worth keeping.
+
+    The row's ``at`` remains the time the live catalog was adopted; only ``auth_refused_at`` records
+    the later denial. No token, account id, URL or response body is persisted."""
+    if not (_cache_entry_valid(existing, fp) and not existing.get("fallback") and existing.get("models")):
+        return None
+    if at is not None and existing["at"] > at:
+        return None
+    return {**existing, "auth_refused_at": time.time() if at is None else at}
+
+
+def _account_grace_active(entry: Any, now: float) -> bool:
+    """Whether account-discovered rows in *entry* may still be advertised.
+
+    A verified catalog is authoritative when written, but an entitlement check is not durable forever:
+    the display grace is bounded to 24h and ends immediately once an explicit auth refusal is observed.
+    """
+    if not isinstance(entry, dict) or entry.get("fallback"):
+        return False
+    if _numeric_cache_time(entry.get("auth_refused_at")):
+        return False
+    return _numeric_cache_time(entry.get("at")) and now - entry["at"] < _PROVIDER_MODELS_ACCOUNT_GRACE_MAX
+
+
+def _cached_entry_rows_and_state(provider: str, entry: dict, now: float, *, tier: Optional[str],
+                                 use_account_grace: bool = True) -> tuple[list[str], str, Optional[int], bool]:
+    """Rows actually adopted from a disk entry plus the wire metadata captured at that same decision."""
+    models = list(entry.get("models") or [])
+    include_gated = use_account_grace and _account_grace_active(entry, now)
+    rows = [model for model in models if include_gated or not _model_requires_account_discovery(provider, model)]
+    age = max(0, int(now - entry["at"])) if _numeric_cache_time(entry.get("at")) else None
+    if entry.get("fallback"):
+        state = "fallback"
+    elif tier == "fresh":
+        state = "fresh"
+    elif tier == "stale":
+        state = "stale"
+    else:
+        state = "unknown"
+    degraded = bool(entry.get("fallback")) or len(rows) != len(models) or state == "unknown"
+    return rows, state, age, degraded
+
+
 def cached_provider_model_ids(
     provider: Optional[str], *, force_refresh: bool = False,
     ttl_seconds: int = _PROVIDER_MODELS_CACHE_TTL, non_blocking: bool = False) -> list[str]:
@@ -1980,60 +2142,80 @@ def cached_provider_model_ids(
     result. Always returns a list.
 
     ``non_blocking`` never waits for a provider probe (#114215). A non-fallback row keeps
-    advertising account-discovered models while stale: the SWR refresh revalidates it."""
+    advertising account-discovered models only inside the bounded grace window while SWR revalidates it.
+    Returned rows carry the cache state captured at the same time the list was adopted."""
     normalized = _normalized_cache_slug(provider)
     if not normalized:
-        return []
+        return _adopted_catalog_rows([], "unknown", None, degraded=True)
     is_ollama = normalized == "ollama"
 
     cache = _load_provider_models_cache()
     fp = _credential_fingerprint(normalized)
     entry = cache.get(normalized)
     now = time.time()
+    tier = _disk_serve_tier(entry, fp, now, is_ollama=is_ollama, ttl_seconds=ttl_seconds)
 
     if not force_refresh:
-        tier = _disk_serve_tier(entry, fp, now, is_ollama=is_ollama, ttl_seconds=ttl_seconds)
         if tier is not None and entry is not None:
             if tier == "stale":
                 _spawn_swr_refresh(normalized)
-            verified = not entry.get("fallback")  # same-fp real catalog: verified, SWR revalidates it
-            return _chat_catalog_rows([m for m in entry["models"] if verified or not _model_requires_account_discovery(normalized, m)])
+            rows, state, age, degraded = _cached_entry_rows_and_state(normalized, entry, now, tier=tier)
+            return _adopted_catalog_rows(rows, state, age, degraded=degraded)
 
     if non_blocking and not force_refresh:
         # Serve same-credential hints past the SWR window while the daemon warms the next open.
         _spawn_swr_refresh(normalized)
-        if _cache_entry_valid(entry, fp, allow_empty=is_ollama):
-            return _chat_catalog_rows([
-                model for model in entry["models"]
-                if not _model_requires_account_discovery(normalized, model)])
-        return []
+        if _cache_entry_valid(entry, fp, allow_empty=is_ollama) and not (tier is None and entry.get("fallback")):
+            rows, state, age, degraded = _cached_entry_rows_and_state(normalized, entry, now, tier=tier)
+            return _adopted_catalog_rows(rows, state, age, degraded=degraded)
+        return _adopted_catalog_rows([], "unknown", None, degraded=True)
 
     live = provider_model_ids(normalized, force_refresh=force_refresh)
+    fetched_at = time.time()
+    if _credential_fingerprint(normalized) != fp:
+        return _adopted_catalog_rows([], "unknown", None, degraded=True)
     if live:
-        fresh = _live_result_entry(fp, live, entry, now)
+        fresh = _live_result_entry(fp, live, entry, fetched_at)
         if fresh is None:
             # The live fetch degraded to the curated list; the account's real catalog is on disk.
-            return _chat_catalog_rows([model for model in (entry["models"] if entry is not None else []) if not _model_requires_account_discovery(normalized, model)])
+            if _catalog_auth_refused(live):
+                current = _store_auth_refusal(normalized, fp, fetched_at)
+                if current is not None:
+                    entry = current
+            serve_tier = _disk_serve_tier(entry, fp, fetched_at, is_ollama=is_ollama, ttl_seconds=ttl_seconds)
+            if _cache_entry_valid(entry, fp, allow_empty=is_ollama) and (serve_tier is not None or not entry.get("fallback")):
+                rows, state, age, degraded = _cached_entry_rows_and_state(
+                    normalized, entry, fetched_at, tier=serve_tier, use_account_grace=not force_refresh)
+                return _adopted_catalog_rows(rows, state, age, degraded=degraded)
+            return _adopted_catalog_rows([], "unknown", None, degraded=True)
         _store_cache_entry(normalized, fresh)
-        return _chat_catalog_rows(list(live))
+        is_fallback = bool(fresh.get("fallback"))
+        return _adopted_catalog_rows(
+            list(live), "fallback" if is_fallback else "live", 0 if is_fallback else None,
+            degraded=is_fallback)
 
     if is_ollama:
         if _ollama_native_probe_reachable():
             # A reachable empty native catalog is authoritative; do not resurrect a stale disk catalog.
-            _store_cache_entry(normalized, _cache_entry(fp, [], now))
-            return []
+            _store_cache_entry(normalized, _cache_entry(fp, [], fetched_at))
+            return _adopted_catalog_rows([], "live", None, degraded=False)
         # A failed/non-native probe is not authoritative: keep a stale catalog rather than blanking
         # the picker during a transient outage.
         same_creds = isinstance(entry, dict) and entry.get("fp") == fp
         if same_creds and isinstance(entry.get("models"), list) and entry["models"]:
-            return _chat_catalog_rows(list(entry["models"]))
-        return []
-    # Live returned nothing: a stale same-fingerprint entry beats an empty result — minus account-gated
-    # models, which only a successful discovery may advertise (the entry itself is untouched, so the
-    # next successful fetch restores them).
+            serve_tier = _disk_serve_tier(entry, fp, fetched_at, is_ollama=is_ollama, ttl_seconds=ttl_seconds)
+            rows, state, age, degraded = _cached_entry_rows_and_state(normalized, entry, fetched_at, tier=serve_tier)
+            return _adopted_catalog_rows(rows, state, age, degraded=degraded)
+        return _adopted_catalog_rows([], "unknown", None, degraded=True)
+    # Live returned nothing: a stale same-fingerprint entry beats an empty result — within the bounded
+    # account-grace rules. The entry itself is untouched, so the next successful fetch restores it.
     if _cache_entry_valid(entry, fp):
-        return _chat_catalog_rows([model for model in entry["models"] if not _model_requires_account_discovery(normalized, model)])
-    return []
+        serve_tier = _disk_serve_tier(entry, fp, fetched_at, is_ollama=is_ollama, ttl_seconds=ttl_seconds)
+        if serve_tier is not None or not entry.get("fallback"):
+            rows, state, age, degraded = _cached_entry_rows_and_state(
+                normalized, entry, fetched_at, tier=serve_tier, use_account_grace=not force_refresh)
+            return _adopted_catalog_rows(rows, state, age, degraded=degraded)
+    return _adopted_catalog_rows([], "unknown", None, degraded=True)
 
 
 def clear_provider_models_cache(provider: Optional[str] = None) -> None:
@@ -2272,15 +2454,36 @@ def _probe_neg_key(base_url: str) -> Optional[str]:
     return f"{host}:{port}" if host else None
 
 
+def _probe_metadata_url(url: Optional[str]) -> Optional[str]:
+    """Public probe metadata strips URL userinfo, query and fragment; those may carry credentials."""
+    if not url:
+        return url
+    parsed = urllib.parse.urlsplit(url)
+    netloc = parsed.netloc.rsplit("@", 1)[-1]
+    return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
+
+
 def _probe_result(
-    models, probed_url, resolved_base_url, suggested_base_url=None, used_fallback=False
+    models, probed_url, resolved_base_url, suggested_base_url=None, used_fallback=False,
+    auth_refused: bool = False,
 ) -> dict[str, Any]:
-    return {
+    result = {
         "models": models,
         "probed_url": probed_url,
         "resolved_base_url": resolved_base_url,
         "suggested_base_url": suggested_base_url,
         "used_fallback": used_fallback}
+    if auth_refused:
+        result["auth_refused"] = True
+    return result
+
+
+def _catalog_probe_http_status(exc: BaseException) -> Optional[int]:
+    """HTTP status carried by a urllib catalog failure, when it carries one."""
+    status = getattr(exc, "code", None)
+    if status is None and isinstance(exc, urllib.error.URLError):
+        status = getattr(exc.reason, "code", None)
+    return status if isinstance(status, int) else None
 
 
 def probe_api_models(
@@ -2334,6 +2537,7 @@ def probe_api_models(
     if _ssl_context is not None:
         _open_kwargs["ssl_context"] = _ssl_context
     all_timed_out = True
+    auth_refused = False
     for candidate_base, is_fallback in candidates:
         url = candidate_base.rstrip("/") + "/models"
         tried.append(url)
@@ -2343,6 +2547,7 @@ def probe_api_models(
             # TLS, authentication and parsing failures must not hide corrected settings.
             cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
             all_timed_out = all_timed_out and isinstance(cause, TimeoutError)
+            auth_refused = auth_refused or _catalog_probe_http_status(exc) in {401, 403}
             continue
         if _neg_key is not None:
             _probe_neg_cache.pop(_neg_key, None)
@@ -2355,13 +2560,14 @@ def probe_api_models(
             probed.append(item.get("id", ""))
         return _probe_result(
             probed, url, candidate_base.rstrip("/"),
-            alternate_base if alternate_base != candidate_base else normalized, is_fallback)
+            alternate_base if alternate_base != candidate_base else normalized, is_fallback,
+            auth_refused=auth_refused and not probed)
 
     if _neg_key is not None and all_timed_out:
         _probe_neg_cache[_neg_key] = time.monotonic()
     return _probe_result(
         None, tried[0] if tried else normalized.rstrip("/") + "/models", normalized,
-        alternate_base if alternate_base != normalized else None)
+        alternate_base if alternate_base != normalized else None, auth_refused=auth_refused)
 
 
 # Legacy id-regex filter for items with no surface tag; unreachable (deletable) once every catalog
@@ -2504,9 +2710,20 @@ def _fetch_ai_gateway_models(timeout: float = 5.0) -> Optional[list[str]]:
 def fetch_api_models(
     api_key: Optional[str], base_url: Optional[str], timeout: float = 5.0,
     api_mode: Optional[str] = None, headers: Optional[dict[str, str]] = None,
+    probe_result_out: Optional[dict] = None,
 ) -> Optional[list[str]]:
-    """Fetch the list of available model IDs from the provider's ``/models`` endpoint."""
+    """Fetch the list of available model IDs from the provider's ``/models`` endpoint.
+
+    When ``probe_result_out`` is a dict it is cleared before the probe, then updated with the full
+    non-secret probe result (endpoint metadata plus any explicit-auth-refusal marker, never credentials)."""
+    if probe_result_out is not None:
+        probe_result_out.clear()
     result = probe_api_models(api_key, base_url, timeout=timeout, api_mode=api_mode, request_headers=headers)
+    if probe_result_out is not None:
+        metadata = dict(result)
+        for key in ("probed_url", "resolved_base_url", "suggested_base_url"):
+            metadata[key] = _probe_metadata_url(metadata.get(key))
+        probe_result_out.update(metadata)
     return result.get("models")
 
 

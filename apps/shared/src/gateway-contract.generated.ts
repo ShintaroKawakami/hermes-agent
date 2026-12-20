@@ -929,6 +929,9 @@ export interface ModelOptionProvider {
   usage_free_models?: string[] | null
   limit?: ProviderLimit | null
   usage?: ProviderUsage | null
+  catalog_state?: 'live' | 'fresh' | 'stale' | 'fallback' | 'unknown' | null
+  catalog_age_seconds?: number | null
+  catalog_degraded?: boolean | null
   [key: string]: unknown
 }
 /** ``hermes_cli/inventory.py::_apply_capabilities``. */
