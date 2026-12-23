@@ -11,6 +11,7 @@ Those stay on AIAgent.
 
 from __future__ import annotations
 
+import gzip
 import logging
 import threading
 from dataclasses import KW_ONLY, dataclass, field
@@ -737,7 +738,13 @@ class ProviderProfile:
 
         try:
             with open_credentialed_url(req, timeout=timeout) as resp:
-                data = json.loads(resp.read().decode())
+                raw = resp.read()
+                # urllib does not decode Content-Encoding for us, so a profile that
+                # asks for gzip (Kimi's default_headers) would otherwise hand us
+                # compressed bytes and fail as a JSON error.
+                if (resp.headers.get("Content-Encoding") or "").strip().lower() == "gzip":
+                    raw = gzip.decompress(raw)
+                data = json.loads(raw.decode())
             items = data if isinstance(data, list) else data.get("data", [])
             from hermes_cli.chat_catalog import chat_catalog_ids
 
